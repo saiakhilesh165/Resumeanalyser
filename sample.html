@@ -1,0 +1,175 @@
+<!-- public/index.html -->
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Live STT</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; }
+    #final { white-space: pre-wrap; font-weight: 600; }
+    #partial { opacity: .6; }
+  </style>
+</head>
+<body>
+  <h1>Live Transcription (AssemblyAI)</h1>
+  <button id="start">Start</button>
+  <button id="stop" disabled>Stop</button>
+  <div id="status">idle</div>
+  <h3>Transcript</h3>
+  <div id="final"></div>
+  <div id="partial"></div>
+
+  <script type="module">
+    const startBtn = document.getElementById('start');
+    const stopBtn  = document.getElementById('stop');
+    const statusEl = document.getElementById('status');
+    const finalEl  = document.getElementById('final');
+    const partialEl= document.getElementById('partial');
+
+    let audioContext, workletNode, ws, mediaStream;
+
+    // Helper: Float32 -> Int16LE
+    function floatTo16BitPCM(float32Array) {
+      const out = new Int16Array(float32Array.length);
+      for (let i = 0; i < float32Array.length; i++) {
+        let s = Math.max(-1, Math.min(1, float32Array[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return out;
+    }
+
+    // Downsample to 16k if needed using OfflineAudioContext
+    async function resampleTo16k(audioBuffer) {
+      if (audioBuffer.sampleRate === 16000) return audioBuffer;
+      const offline = new OfflineAudioContext(1, Math.ceil(audioBuffer.duration * 16000), 16000);
+      const src = offline.createBufferSource();
+      // mixdown to mono
+      const mono = offline.createBuffer(1, audioBuffer.length, audioBuffer.sampleRate);
+      const tmp = new Float32Array(audioBuffer.length);
+      // average channels
+      const ch0 = audioBuffer.getChannelData(0);
+      if (audioBuffer.numberOfChannels === 1) {
+        mono.copyToChannel(ch0, 0);
+      } else {
+        const ch1 = audioBuffer.getChannelData(1);
+        for (let i = 0; i < tmp.length; i++) tmp[i] = (ch0[i] + ch1[i]) / 2;
+        mono.copyToChannel(tmp, 0);
+      }
+      src.buffer = mono;
+      src.connect(offline.destination);
+      src.start(0);
+      return await offline.startRendering();
+    }
+
+    async function start() {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      statusEl.textContent = 'requesting mic...';
+
+      // 1) fetch temp token from our backend
+      const { token } = await (await fetch('/token')).json();
+
+      // 2) mic
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+      audioContext = new AudioContext({ sampleRate: 48000 }); // typical device rate
+      await audioContext.audioWorklet.addModule(URL.createObjectURL(new Blob([`
+        class PCMWorklet extends AudioWorkletProcessor {
+          constructor(){ super(); this._buffer = []; this._frames = 0; }
+          process(inputs) {
+            const input = inputs[0];
+            if (!input || !input[0]) return true;
+            this.port.postMessage(input[0]); // send Float32Array chunk to main thread
+            return true;
+          }
+        }
+        registerProcessor('pcm-worklet', PCMWorklet);
+      `], { type: 'text/javascript' })));
+
+      const source = audioContext.createMediaStreamSource(mediaStream);
+      workletNode = new AudioWorkletNode(audioContext, 'pcm-worklet');
+      source.connect(workletNode).connect(audioContext.destination); // monitor optional
+
+      // 3) open WS to AssemblyAI (send 16k PCM S16LE bytes, ~100ms frames)
+      const sampleRate = 16000;
+      ws = new WebSocket(`wss://streaming.assemblyai.com/v3/ws?sample_rate=${sampleRate}&token=${encodeURIComponent(token)}`);
+      ws.binaryType = 'arraybuffer';
+
+      ws.onopen = () => { statusEl.textContent = 'connected'; };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(typeof evt.data === 'string' ? evt.data : new TextDecoder().decode(evt.data));
+          // Session begin
+          if (msg.type === 'sessionBegins') return;
+          // Turn-based result (schema may evolve; check fields)
+          if (msg.type === 'turn') {
+            const { text, is_final, formatted_text } = msg;
+            if (is_final) {
+              finalEl.textContent += (formatted_text ?? text) + ' ';
+              partialEl.textContent = '';
+            } else {
+              partialEl.textContent = text ?? '';
+            }
+          }
+          // Termination
+          if (msg.type === 'termination') {
+            statusEl.textContent = 'terminated by server';
+          }
+        } catch (e) {
+          console.warn('Non-JSON message', e);
+        }
+      };
+
+      ws.onerror = (e) => { console.error(e); statusEl.textContent = 'ws error'; };
+      ws.onclose = () => { statusEl.textContent = 'closed'; };
+
+      // 4) consume Float32 chunks from the Worklet, resample to 16k, convert to Int16LE, send every ~100ms
+      const frameMs = 100;
+      const deviceRate = audioContext.sampleRate;
+      let acc = new Float32Array(0);
+      workletNode.port.onmessage = async (e) => {
+        const chunk = e.data; // Float32 PCM at deviceRate
+        // concat
+        const merged = new Float32Array(acc.length + chunk.length);
+        merged.set(acc, 0);
+        merged.set(chunk, acc.length);
+        acc = merged;
+
+        // if we have >= frameMs worth of audio at deviceRate, process
+        const needed = Math.floor(deviceRate * (frameMs / 1000));
+        while (acc.length >= needed) {
+          const frame = acc.slice(0, needed);
+          acc = acc.slice(needed);
+
+          // pack into an AudioBuffer so we can resample
+          const ab = new AudioBuffer({ length: frame.length, numberOfChannels: 1, sampleRate: deviceRate });
+          ab.copyToChannel(frame, 0);
+
+          const resampled = await resampleTo16k(ab);
+          const f32 = resampled.getChannelData(0);
+          const i16 = floatTo16BitPCM(f32);
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send(i16.buffer); // raw bytes (ArrayBuffer)
+          }
+        }
+      };
+    }
+
+    function stop() {
+      stopBtn.disabled = true;
+      startBtn.disabled = false;
+      workletNode?.disconnect();
+      audioContext?.close();
+      mediaStream?.getTracks()?.forEach(t => t.stop());
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        // graceful termination (server supports explicit termination messages)
+        ws.close();
+      }
+      statusEl.textContent = 'stopped';
+    }
+
+    startBtn.onclick = start;
+    stopBtn.onclick  = stop;
+  </script>
+</body>
+</html>
